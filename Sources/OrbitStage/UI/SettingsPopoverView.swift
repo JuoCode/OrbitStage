@@ -25,15 +25,15 @@ struct SettingsPopoverView: View {
             // Permissions checklist (shown only when missing)
             if !permissions.accessibilityGranted || !permissions.screenRecordingGranted {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("需要系统权限")
+                    Text(L10n.t("Permissions Required", "需要系统权限"))
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(.orange)
 
                     if !permissions.accessibilityGranted {
                         permissionRow(
-                            title: "辅助功能权限",
-                            subtitle: "用于监听窗口缩放、居中与读取 Dock 角标",
-                            actionTitle: "去授权"
+                            title: L10n.t("Accessibility", "辅助功能权限"),
+                            subtitle: L10n.t("Center windows, track resize & read Dock badges", "用于监听窗口缩放、居中与读取 Dock 角标"),
+                            actionTitle: L10n.t("Grant", "去授权")
                         ) {
                             permissions.requestAccessibility()
                             permissions.openAccessibilitySettings()
@@ -42,9 +42,9 @@ struct SettingsPopoverView: View {
 
                     if !permissions.screenRecordingGranted {
                         permissionRow(
-                            title: "屏幕录制权限",
-                            subtitle: "用于实时显示四周其他窗口的缩略图画面",
-                            actionTitle: "去授权"
+                            title: L10n.t("Screen Recording", "屏幕录制权限"),
+                            subtitle: L10n.t("Render live thumbnails of your other windows", "用于实时显示四周其他窗口的缩略图画面"),
+                            actionTitle: L10n.t("Grant", "去授权")
                         ) {
                             permissions.requestScreenRecording()
                             permissions.openScreenRecordingSettings()
@@ -61,9 +61,14 @@ struct SettingsPopoverView: View {
                 Button {
                     controller.toggleZenMode()
                 } label: {
-                    Label(controller.zenMode ? "退出专注隐身" : "纯净专注", systemImage: controller.zenMode ? "eye" : "eye.slash")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .frame(maxWidth: .infinity)
+                    Label(
+                        controller.zenMode
+                            ? L10n.t("Exit Zen Mode", "退出专注隐身")
+                            : L10n.t("Zen Mode", "纯净专注"),
+                        systemImage: controller.zenMode ? "eye" : "eye.slash"
+                    )
+                    .font(.system(size: 11.5, weight: .medium))
+                    .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
                 .tint(controller.zenMode ? .accentColor : nil)
@@ -72,7 +77,7 @@ struct SettingsPopoverView: View {
                 Button {
                     controller.centerCurrentWindowNow()
                 } label: {
-                    Label("居中当前", systemImage: "viewfinder")
+                    Label(L10n.t("Center Active", "居中当前"), systemImage: "viewfinder")
                         .font(.system(size: 11.5, weight: .medium))
                         .frame(maxWidth: .infinity)
                 }
@@ -84,11 +89,11 @@ struct SettingsPopoverView: View {
 
             // Behavior & Visual Toggles
             VStack(alignment: .leading, spacing: 8) {
-                Toggle("自动隐藏其他窗口（只留当前）", isOn: $controller.hideOtherApps)
-                Toggle("点击缩略图后自动居中", isOn: $controller.centerOnClick)
-                Toggle("记住每个 App 的居中尺寸", isOn: $controller.rememberAppSizes)
-                Toggle("微弧幕 3D 透视效果", isOn: $controller.enable3DPerspective)
-                Toggle("登录时自动启动", isOn: Binding(
+                Toggle(L10n.t("Auto-hide other windows", "自动隐藏其他窗口（只留当前）"), isOn: $controller.hideOtherApps)
+                Toggle(L10n.t("Center window on click", "点击缩略图后自动居中"), isOn: $controller.centerOnClick)
+                Toggle(L10n.t("Remember per-app window size", "记住每个 App 的居中尺寸"), isOn: $controller.rememberAppSizes)
+                Toggle(L10n.t("3D arc perspective", "微弧幕 3D 透视效果"), isOn: $controller.enable3DPerspective)
+                Toggle(L10n.t("Launch at login", "登录时自动启动"), isOn: Binding(
                     get: { launchAtLogin.isEnabled },
                     set: { launchAtLogin.setEnabled($0) }
                 ))
@@ -100,21 +105,21 @@ struct SettingsPopoverView: View {
             // Layout tuning
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text("缩略图大小")
+                    Text(L10n.t("Thumbnail Size", "缩略图大小"))
                         .font(.system(size: 12.5))
                     Spacer()
                     Picker("", selection: $controller.sizePreset) {
                         ForEach(ThumbnailSizePreset.allCases) { preset in
-                            Text(preset.rawValue).tag(preset)
+                            Text(preset.label).tag(preset)
                         }
                     }
                     .pickerStyle(.segmented)
-                    .frame(width: 126)
+                    .frame(width: 146)
                 }
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack {
-                        Text("环绕间距")
+                        Text(L10n.t("Orbit Gap", "环绕间距"))
                             .font(.system(size: 12.5))
                         Spacer()
                         Text("\(Int(controller.activeClearance)) px")
@@ -123,6 +128,19 @@ struct SettingsPopoverView: View {
                     }
                     Slider(value: $controller.activeClearance, in: 4...48, step: 2)
                 }
+
+                HStack {
+                    Text(L10n.t("Language", "界面语言"))
+                        .font(.system(size: 12.5))
+                    Spacer()
+                    Picker("", selection: $controller.appLanguage) {
+                        ForEach(AppLanguage.allCases) { lang in
+                            Text(lang.displayName).tag(lang)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .frame(width: 118)
+                }
             }
 
             // Pinned-visible whitelist
@@ -130,13 +148,17 @@ struct SettingsPopoverView: View {
                 Divider()
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text("常驻白名单（不自动隐藏）")
+                        Text(L10n.t("Always Visible Apps", "常驻白名单（不自动隐藏）"))
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(.secondary)
                         Spacer()
                         if let bid = controller.activeBundleID, !controller.activeAppName.isEmpty {
                             let isPinned = controller.pinnedVisibleBundleIDs.contains(bid)
-                            Button(isPinned ? "取消固定当前" : "固定 \(controller.activeAppName)") {
+                            Button(
+                                isPinned
+                                    ? L10n.t("Unpin Current", "取消固定当前")
+                                    : L10n.t("Pin \(controller.activeAppName)", "固定 \(controller.activeAppName)")
+                            ) {
                                 controller.togglePinVisible(bundleID: bid, appName: controller.activeAppName)
                             }
                             .font(.system(size: 11))
@@ -174,7 +196,7 @@ struct SettingsPopoverView: View {
             if !controller.ignoredAppEntries.isEmpty {
                 Divider()
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("已忽略的浮窗/工具（不参与 Stage）")
+                    Text(L10n.t("Ignored Floating Utilities", "已忽略的浮窗/工具（不参与 Stage）"))
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(.secondary)
 
@@ -207,23 +229,29 @@ struct SettingsPopoverView: View {
 
             // Shortcut cheat-sheet & Footer
             VStack(alignment: .leading, spacing: 6) {
-                Text("⇧+点击 同台双开 · ⌃⌥+方向键 切换 · ⌥⌘Z 专注隐身")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
+                Text(L10n.t(
+                    "⇧+Click Co-Stage · ⌃⌥+Arrows Switch · ⌥⌘Z Zen",
+                    "⇧+点击 同台双开 · ⌃⌥+方向键 切换 · ⌥⌘Z 专注隐身"
+                ))
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
 
                 if let err = controller.captureService.lastError {
-                    Text("截屏提示：\(err)")
+                    Text(L10n.t("Capture note: \(err)", "截屏提示：\(err)"))
                         .font(.system(size: 10.5))
                         .foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
                 HStack {
-                    Text("当前漂浮窗口：\(controller.trackedWindowCount) 个")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
+                    Text(L10n.t(
+                        "Orbiting windows: \(controller.trackedWindowCount)",
+                        "当前漂浮窗口：\(controller.trackedWindowCount) 个"
+                    ))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
                     Spacer()
-                    Button("退出") {
+                    Button(L10n.t("Quit", "退出")) {
                         NSApp.terminate(nil)
                     }
                     .buttonStyle(.plain)
@@ -233,7 +261,7 @@ struct SettingsPopoverView: View {
             }
         }
         .padding(14)
-        .frame(width: 312)
+        .frame(width: 318)
         .onAppear {
             permissions.refresh()
             launchAtLogin.refresh()
@@ -242,12 +270,12 @@ struct SettingsPopoverView: View {
 
     private var statusSubtitle: String {
         if !controller.isEnabled {
-            return "已暂停 · 快捷键 ⌥⌘O"
+            return L10n.t("Paused · Toggle ⌥⌘O", "已暂停 · 快捷键 ⌥⌘O")
         }
         if controller.zenMode {
-            return "纯净专注模式中 · 快捷键 ⌥⌘Z"
+            return L10n.t("Zen Mode · Toggle ⌥⌘Z", "纯净专注模式中 · 快捷键 ⌥⌘Z")
         }
-        return "运行中 · 开关 ⌥⌘O"
+        return L10n.t("Active · Toggle ⌥⌘O", "运行中 · 开关 ⌥⌘O")
     }
 
     private func permissionRow(title: String, subtitle: String, actionTitle: String, action: @escaping () -> Void) -> some View {

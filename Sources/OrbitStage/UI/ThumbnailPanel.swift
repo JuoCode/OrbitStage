@@ -246,21 +246,23 @@ struct ThumbnailCardView: View {
                 }
         )
         .contextMenu {
-            Button("切换到此窗口") {
+            Button(L10n.t("Switch to Window", "切换到此窗口")) {
                 callbacks.onSelect(false)
             }
-            Button("同台并排打开（⇧ + 点击）") {
+            Button(L10n.t("Co-Stage Side by Side (⇧ + Click)", "同台并排打开（⇧ + 点击）")) {
                 callbacks.onCoStage()
             }
             Divider()
-            Button(model.isPinnedVisible ? "取消保持显示" : "保持显示（不自动隐藏此 App）") {
+            Button(model.isPinnedVisible
+                   ? L10n.t("Unpin Always Visible", "取消保持显示")
+                   : L10n.t("Keep Always Visible (Don't Auto-Hide)", "保持显示（不自动隐藏此 App）")) {
                 callbacks.onTogglePinVisible()
             }
-            Button("忽略此 App（浮窗/工具，不参与 Stage）") {
+            Button(L10n.t("Ignore App (Floating Utility)", "忽略此 App（浮窗/工具，不参与 Stage）")) {
                 callbacks.onIgnoreApp()
             }
             Divider()
-            Button("关闭此窗口", role: .destructive) {
+            Button(L10n.t("Close Window", "关闭此窗口"), role: .destructive) {
                 callbacks.onCloseWindow()
             }
         }

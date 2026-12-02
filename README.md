@@ -1,41 +1,112 @@
+<div align="center">
+
 # OrbitStage
 
-一个原生 macOS 窗口环绕工作台（Swift + AppKit + ScreenCaptureKit）：当前使用中的窗口位于屏幕正中央、可随意调整大小，其余打开的窗口以实时缩略图形式固定环绕在当前窗口的上下左右。
+**A spatial, Stage-Manager-inspired native window manager for macOS.**
 
-## 核心特性
+Keep your active window freely resizable in the center while every other open window orbits around it as live, fixed-slot thumbnails.
 
-- **中心聚焦 + 自动隐藏其他窗口**：桌面只保留当前工作窗口与四周缩略图，点击任意缩略图即可切换并像素级居中。
-- **四周固定槽位，绝不互换**：优先左右对称排布，多出后排到上下两侧；每个窗口拥有专属固定槽位，切到中间时原槽位保留，切走后退回原位。
-- **自由拖拽重排与跨边**：按住任意缩略图可上下调整顺序，或直接从左拖到右（及上下任意边），周围卡片平滑缓动让位。
-- **平滑外移避让**：拉大中心窗口靠近缩略图时，卡片沿所在边平滑向外退让并在屏幕边缘留出露边，悬停即滑回。
-- **Dock 未读角标同步 + 新消息脉动**：实时读取 Dock 上的 `AXStatusLabel` 显示在对应缩略图右上角，未读数增加时轻柔脉动提醒。
-- **同台双开（`⇧ + 点击`）**：按住 Shift 点击任意缩略图，与当前窗口左右并排居中对照工作。
-- **拖拽文件悬停切换（Spring-loaded）**：拖动文件/图片/文字悬停在缩略图上 `0.4s`，自动唤回目标窗口以便松手投递。
-- **方向键肌肉记忆切换**：`⌃⌥ + ↑/↓/←/→` 直接切到对应方向的窗口。
-- **纯净专注 / 录屏隐身（`⌥⌘Z`）**：一键淡出隐藏四周所有缩略图，投屏或专注写作不泄密。
-- **常驻白名单 & 浮窗工具忽略**：内置忽略 Shottr / CleanShot X / Snipaste / Raycast / 画中画等浮窗工具，也支持右键任意卡片加入白名单或忽略列表。
-- **更多细节**：微弧幕 3D 透视（可开关）、记住每个 App 的理想居中尺寸、悬停极简关闭按钮、开机自启动（`SMAppService`）。
+[Live Interactive Demo](https://juocode.github.io/OrbitStage/) · [中文文档](./README.zh-CN.md) · [Report Bug](https://github.com/JuoCode/OrbitStage/issues/new?template=bug_report.md) · [Request Feature](https://github.com/JuoCode/OrbitStage/issues/new?template=feature_request.md)
 
-## 快捷键
+[![macOS 14+](https://img.shields.io/badge/macOS-14.0%2B-000000?logo=apple&logoColor=white)](https://www.apple.com/macos/)
+[![Swift 5.10+](https://img.shields.io/badge/Swift-5.10%2B-F05138?logo=swift&logoColor=white)](https://swift.org)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![CI](https://github.com/JuoCode/OrbitStage/actions/workflows/ci.yml/badge.svg)](https://github.com/JuoCode/OrbitStage/actions/workflows/ci.yml)
 
-| 快捷键 / 手势 | 功能 |
+</div>
+
+---
+
+## Why OrbitStage?
+
+Apple's built-in Stage Manager stacks windows along a single left strip and shifts them around unpredictably. **OrbitStage** reimagines the stage around your active window:
+
+- **Center Focus, Zero Clutter** — Your active window stays dead-center and freely resizable. Other apps are automatically hidden until you click their orbiting thumbnail.
+- **Permanent Non-Swapping Slots** — Every window keeps its own fixed home slot on the left, right, top, or bottom edge. Clicking a window into the center reserves its slot so it always returns to the exact same place—never swapping positions with another window.
+- **Drag to Reorder & Move Across Edges** — Grab any thumbnail to reorder vertically or drag it from left to right (or top/bottom) with smooth, damped glide animations.
+- **Smart Outward Yield** — Expand your center window and nearby thumbnails smoothly glide outward to stay out of your way, leaving a subtle edge peek that slides back on hover.
+- **Live Dock Notification Badges** — Mirrors unread counts and red dots (`AXStatusLabel`) from the macOS Dock directly onto the top-right corner of each thumbnail, with a gentle pulse when new messages arrive.
+- **Co-Stage Side by Side (`⇧ + Click`)** — Hold `Shift` and click any thumbnail to pair it side-by-side with your active window.
+- **Spring-Loaded Drag & Drop** — Drag files, images, or text over any thumbnail for `0.4s` to surface and center that window mid-drag.
+- **Zen Mode (`⌥⌘Z`)** — Instantly fade out all orbiting thumbnails for distraction-free writing or private screen sharing.
+- **Smart Filtering & Whitelists** — Filters out phantom Qt/Electron helper windows, automatically ignores floating utilities (Shottr, CleanShot X, Snipaste, Raycast, Alfred, PiP), and lets you pin always-visible apps or remember per-app center sizes.
+
+---
+
+## Keyboard Shortcuts & Gestures
+
+| Shortcut / Gesture | Action |
 | --- | --- |
-| `⌥⌘O` | 开启 / 暂停 OrbitStage |
-| `⌥⌘Z` | 纯净专注 / 录屏隐身 |
-| `⌃⌥ + ← / → / ↑ / ↓` | 切换到左 / 右 / 上 / 下方向对应的窗口 |
-| `⇧ + 点击缩略图` | 同台左右并排双开 |
-| 按住拖拽缩略图 | 上下重排或跨边调整固定槽位 |
-| 拖文件悬停缩略图 `0.4s` | 自动切到该窗口以便投递 |
+| `⌥⌘O` | Toggle OrbitStage On / Off |
+| `⌥⌘Z` | Toggle Zen Mode (hide/show orbiting thumbnails) |
+| `⌃⌥ + ← / → / ↑ / ↓` | Switch to the window on the left / right / top / bottom edge |
+| `⇧ + Click` thumbnail | Co-Stage side-by-side with the active window |
+| Drag thumbnail | Reorder vertically or move across left / right / top / bottom edges |
+| Drag file over thumbnail (`0.4s`) | Spring-load and surface the target window |
+| Right-click thumbnail | Switch, Co-Stage, Pin Always Visible, Ignore App, or Close Window |
 
-## 编译与运行
+---
 
-环境要求：macOS 14.0+、Xcode / Swift 5.10+。
+## Build & Install
+
+### Requirements
+- macOS 14.0 (Sonoma) or later
+- Xcode / Swift 5.10+
+
+### Quick Start
 
 ```bash
+git clone https://github.com/JuoCode/OrbitStage.git
+cd OrbitStage
 ./build_app.sh
 open /Applications/OrbitStage.app
 ```
 
-首次运行请在「系统设置 → 隐私与安全性」中为 **OrbitStage** 授予：
-1. **辅助功能**：用于窗口居中、监听缩放、过滤标准窗口及读取 Dock 角标。
-2. **屏幕录制**：用于实时渲染四周窗口缩略图预览。
+> **Code Signing Note:** `build_app.sh` automatically signs with your first local `Apple Development` certificate (preserving macOS Privacy permissions across rebuilds), or falls back to ad-hoc signing if none is found. You can override the identity with `ORBITSTAGE_SIGN_IDENTITY`.
+
+### Required macOS Permissions
+
+Because OrbitStage manages windows across applications and renders live previews, it runs outside the App Sandbox and requires two standard macOS Privacy permissions (guided directly from the menu bar popover):
+
+1. **Accessibility** — Center windows, track real-time resize/move, filter standard windows, close windows, and read Dock badges.
+2. **Screen Recording** — Capture crisp Retina window thumbnails via `ScreenCaptureKit`.
+
+No network requests are ever made. Everything stays 100% local on your Mac.
+
+---
+
+## Architecture
+
+```text
+Sources/OrbitStage/
+├── OrbitStageApp.swift             # AppKit menu-bar application entry point
+├── Localization/
+│   └── L10n.swift                  # System-aware localization (English / Simplified Chinese)
+├── Models/
+│   └── WindowInfo.swift            # Window metadata & CoreGraphics <-> AppKit coordinate math
+├── Layout/
+│   └── OrbitLayoutEngine.swift     # Permanent slot allocation, outward push & drag reordering
+├── Services/
+│   ├── WindowDiscoveryService.swift # CGWindowList + AXStandardWindow filtering & utility ignore list
+│   ├── WindowActionService.swift    # LaunchServices reopen, yieldActivation, centering & Co-Stage
+│   ├── ThumbnailCaptureService.swift# ScreenCaptureKit high-DPI window snapshot cache
+│   ├── DockBadgeService.swift       # Dock AXStatusLabel badge reader
+│   ├── GlobalHotKeyManager.swift    # Carbon global hotkeys
+│   ├── PermissionsManager.swift     # Accessibility & Screen Recording status/deep-links
+│   └── LaunchAtLoginManager.swift   # SMAppService login item integration
+└── UI/
+    ├── StageController.swift        # Central state coordinator & AXObserver real-time tracking
+    ├── ThumbnailPanel.swift         # Non-activating floating NSPanel, 60fps glide & spring-load drop
+    ├── MenuBarController.swift      # NSStatusItem + popover controller
+    └── SettingsPopoverView.swift    # SwiftUI menu-bar settings interface
+```
+
+---
+
+## Contributing
+
+Contributions, bug reports, and feature ideas are welcome! Please read [CONTRIBUTING.md](./CONTRIBUTING.md) before opening a pull request.
+
+## License
+
+Released under the [MIT License](./LICENSE).

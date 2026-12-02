@@ -4,11 +4,19 @@ import Combine
 import CoreGraphics
 
 enum ThumbnailSizePreset: String, CaseIterable, Identifiable {
-    case small = "小"
-    case medium = "中"
-    case large = "大"
+    case small = "small"
+    case medium = "medium"
+    case large = "large"
 
     var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .small: return L10n.t("Small", "小")
+        case .medium: return L10n.t("Medium", "中")
+        case .large: return L10n.t("Large", "大")
+        }
+    }
 
     var size: CGSize {
         switch self {
@@ -80,6 +88,13 @@ final class StageController: ObservableObject {
             UserDefaults.standard.set(sizePreset.rawValue, forKey: "OrbitStage.sizePreset")
             layoutEngine.reset()
             syncLayout(animated: true)
+        }
+    }
+
+    @Published var appLanguage: AppLanguage = L10n.selectedLanguage {
+        didSet {
+            L10n.selectedLanguage = appLanguage
+            objectWillChange.send()
         }
     }
 

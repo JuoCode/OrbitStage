@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleDevelopmentRegion</key>
-    <string>zh_CN</string>
+    <string>en</string>
     <key>CFBundleExecutable</key>
     <string>OrbitStage</string>
     <key>CFBundleIdentifier</key>
@@ -27,6 +27,6 @@
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSScreenCaptureUsageDescription</key>
-    <string>OrbitStage 需要屏幕录制权限以在屏幕四周实时显示其他打开窗口的缩略图预览。</string>
+    <string>OrbitStage needs Screen Recording permission to render live thumbnails of your other open windows around the active window.</string>
 </dict>
 </plist>
