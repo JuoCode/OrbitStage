@@ -395,6 +395,16 @@ final class StageController: ObservableObject {
         detachAXObserver()
     }
 
+    private func scheduleFollowUpSyncs() {
+        for delay in [0.25, 0.65] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, self.isEnabled, !self.isSwitchingWindow else { return }
+                self.syncLayout(animated: true)
+                self.captureMissingThumbnails()
+            }
+        }
+    }
+
     private func installWorkspaceObservers() {
         let nc = NSWorkspace.shared.notificationCenter
         let appActivate = nc.addObserver(
@@ -406,6 +416,31 @@ final class StageController: ObservableObject {
                 guard let self, !self.isSwitchingWindow else { return }
                 self.syncLayout(animated: true)
                 self.captureMissingThumbnails()
+                self.scheduleFollowUpSyncs()
+            }
+        }
+
+        let appLaunch = nc.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.syncLayout(animated: true)
+                self.scheduleFollowUpSyncs()
+            }
+        }
+
+        let appUnhide = nc.addObserver(
+            forName: NSWorkspace.didUnhideApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, !self.isSwitchingWindow else { return }
+                self.syncLayout(animated: true)
+                self.scheduleFollowUpSyncs()
             }
         }
 
@@ -430,7 +465,7 @@ final class StageController: ObservableObject {
             }
         }
 
-        workspaceObservers = [appActivate, appTerminate, spaceChange]
+        workspaceObservers = [appActivate, appLaunch, appUnhide, appTerminate, spaceChange]
 
         let screenChange = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
@@ -968,13 +1003,17 @@ final class StageController: ObservableObject {
         detachAXObserver()
 
         var observer: AXObserver?
-        let callback: AXObserverCallback = { _, _, _, refcon in
+        let callback: AXObserverCallback = { _, _, notification, refcon in
             guard let refcon else { return }
+            let notifName = notification as String
+            let isContinuousDrag = (notifName == kAXMovedNotification || notifName == kAXResizedNotification)
             let controller = Unmanaged<StageController>.fromOpaque(refcon).takeUnretainedValue()
             DispatchQueue.main.async {
-                let now = CFAbsoluteTimeGetCurrent()
-                guard now - controller.lastAXGeometrySync >= 0.045 else { return }
-                controller.lastAXGeometrySync = now
+                if isContinuousDrag {
+                    let now = CFAbsoluteTimeGetCurrent()
+                    guard now - controller.lastAXGeometrySync >= 0.045 else { return }
+                    controller.lastAXGeometrySync = now
+                }
                 controller.syncLayout(animated: true)
             }
         }
