@@ -43,8 +43,8 @@ final class ThumbnailCaptureService: ObservableObject {
             let scWindows = content.windows.filter { wanted.contains($0.windowID) }
 
             let scale: CGFloat = 2.0
-            let maxPixelW = max(480, Int(targetSize.width * scale))
-            let maxPixelH = max(320, Int(targetSize.height * scale))
+            let maxPixelW = max(320, min(460, Int(targetSize.width * scale)))
+            let maxPixelH = max(200, min(300, Int(targetSize.height * scale)))
 
             for scWindow in scWindows {
                 let filter = SCContentFilter(desktopIndependentWindow: scWindow)

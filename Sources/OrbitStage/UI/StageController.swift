@@ -137,9 +137,10 @@ final class StageController: ObservableObject {
     private var isSwitchingWindow: Bool = false
 
     private var syncTimer: Timer?
-    private var captureTimer: Timer?
+    private var badgeTimer: Timer?
     private var workspaceObservers: [NSObjectProtocol] = []
     private var appObservers: [NSObjectProtocol] = []
+    private var lastAXGeometrySync: CFAbsoluteTime = 0
 
     // AXObserver for real-time drag/resize tracking of the active window
     private var axObserver: AXObserver?
@@ -322,22 +323,31 @@ final class StageController: ObservableObject {
         launchAtLogin.refresh()
         installWorkspaceObservers()
         syncLayout(animated: false)
-        triggerThumbnailRefresh()
+        captureMissingThumbnails()
         refreshDockBadges()
 
-        syncTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+        // Low-frequency fallback sync (real-time changes are driven by NSWorkspace + AXObserver)
+        let sync = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.syncLayout(animated: true)
             }
         }
+        sync.tolerance = 0.4
+        syncTimer = sync
 
-        captureTimer = Timer.scheduledTimer(withTimeInterval: 1.8, repeats: true) { [weak self] _ in
+        // Calm periodic Dock badge & permission check (zero ScreenCaptureKit polling while idle!)
+        let badge = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                self?.permissions.refresh()
-                self?.refreshDockBadges()
-                self?.triggerThumbnailRefresh()
+                guard let self else { return }
+                self.permissions.refresh()
+                self.refreshDockBadges()
+                if !self.hideOtherApps {
+                    self.captureVisibleThumbnailsIfNeeded()
+                }
             }
         }
+        badge.tolerance = 1.0
+        badgeTimer = badge
     }
 
     func stop() {
@@ -367,8 +377,8 @@ final class StageController: ObservableObject {
     private func stopTimersAndObservers() {
         syncTimer?.invalidate()
         syncTimer = nil
-        captureTimer?.invalidate()
-        captureTimer = nil
+        badgeTimer?.invalidate()
+        badgeTimer = nil
 
         let nc = NSWorkspace.shared.notificationCenter
         for token in workspaceObservers {
@@ -395,7 +405,17 @@ final class StageController: ObservableObject {
             Task { @MainActor in
                 guard let self, !self.isSwitchingWindow else { return }
                 self.syncLayout(animated: true)
-                self.triggerThumbnailRefresh()
+                self.captureMissingThumbnails()
+            }
+        }
+
+        let appTerminate = nc.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.syncLayout(animated: true)
             }
         }
 
@@ -406,11 +426,11 @@ final class StageController: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor in
                 self?.syncLayout(animated: false)
-                self?.triggerThumbnailRefresh()
+                self?.captureMissingThumbnails()
             }
         }
 
-        workspaceObservers = [appActivate, spaceChange]
+        workspaceObservers = [appActivate, appTerminate, spaceChange]
 
         let screenChange = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
@@ -687,7 +707,7 @@ final class StageController: ObservableObject {
         }
 
         if hasNewPanels {
-            triggerThumbnailRefresh()
+            captureMissingThumbnails()
         }
     }
 
@@ -767,7 +787,7 @@ final class StageController: ObservableObject {
             try? await Task.sleep(nanoseconds: 140_000_000)
             self.isSwitchingWindow = false
             self.syncLayout(animated: true)
-            self.triggerThumbnailRefresh()
+            self.captureMissingThumbnails()
         }
     }
 
@@ -791,7 +811,7 @@ final class StageController: ObservableObject {
             try? await Task.sleep(nanoseconds: 140_000_000)
             self.isSwitchingWindow = false
             self.syncLayout(animated: true)
-            self.triggerThumbnailRefresh()
+            self.captureMissingThumbnails()
         }
     }
 
@@ -891,12 +911,29 @@ final class StageController: ObservableObject {
         return newNum > oldNum
     }
 
-    private func triggerThumbnailRefresh() {
+    /// Only captures panels that don't have a cached thumbnail yet (zero redundant ScreenCaptureKit work).
+    private func captureMissingThumbnails() {
         guard isEnabled else { return }
-        var ids = Array(panels.keys)
-        if let activeID = lastActiveWindow?.id {
-            ids.append(activeID)
+        let missingIDs = panels.keys.filter { !captureService.hasCachedImage(for: $0) }
+        let keepIDs = Set(knownWindows.keys)
+        captureService.pruneCache(keeping: keepIDs)
+        guard !missingIDs.isEmpty else { return }
+        let cardSize = sizePreset.size
+
+        Task { @MainActor in
+            let updated = await captureService.refreshBackground(windowIDs: missingIDs, targetSize: cardSize)
+            for (id, panel) in panels {
+                if let img = updated[id] {
+                    panel.model.thumbnail = img
+                }
+            }
         }
+    }
+
+    /// Used only when `hideOtherApps == false` to occasionally refresh visible orbit windows.
+    private func captureVisibleThumbnailsIfNeeded() {
+        guard isEnabled, !hideOtherApps else { return }
+        let ids = Array(panels.keys)
         guard !ids.isEmpty else { return }
         let cardSize = sizePreset.size
         let keepIDs = Set(knownWindows.keys)
@@ -935,6 +972,9 @@ final class StageController: ObservableObject {
             guard let refcon else { return }
             let controller = Unmanaged<StageController>.fromOpaque(refcon).takeUnretainedValue()
             DispatchQueue.main.async {
+                let now = CFAbsoluteTimeGetCurrent()
+                guard now - controller.lastAXGeometrySync >= 0.045 else { return }
+                controller.lastAXGeometrySync = now
                 controller.syncLayout(animated: true)
             }
         }
