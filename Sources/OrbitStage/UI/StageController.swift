@@ -33,6 +33,18 @@ struct PinnedAppEntry: Identifiable, Equatable {
     var id: String { bundleID }
 }
 
+private struct PersistedWindowRecord: Codable, Equatable {
+    let id: UInt32
+    let pid: Int32
+    let bundleID: String?
+    let appName: String
+    let title: String
+    let x: Double
+    let y: Double
+    let width: Double
+    let height: Double
+}
+
 @MainActor
 final class StageController: ObservableObject {
     @Published var isEnabled: Bool = true {
@@ -74,6 +86,16 @@ final class StageController: ObservableObject {
         }
     }
 
+    @Published var enableTopBottomSlots: Bool = false {
+        didSet {
+            UserDefaults.standard.set(enableTopBottomSlots, forKey: "OrbitStage.enableTopBottomSlots")
+            if enableTopBottomSlots {
+                layoutEngine.reset()
+            }
+            syncLayout(animated: true)
+        }
+    }
+
     @Published var enable3DPerspective: Bool = true {
         didSet {
             UserDefaults.standard.set(enable3DPerspective, forKey: "OrbitStage.enable3DPerspective")
@@ -86,7 +108,6 @@ final class StageController: ObservableObject {
     @Published var sizePreset: ThumbnailSizePreset = .medium {
         didSet {
             UserDefaults.standard.set(sizePreset.rawValue, forKey: "OrbitStage.sizePreset")
-            layoutEngine.reset()
             syncLayout(animated: true)
         }
     }
@@ -110,6 +131,7 @@ final class StageController: ObservableObject {
     @Published private(set) var trackedWindowCount: Int = 0
     @Published private(set) var activeAppName: String = ""
     @Published private(set) var activeBundleID: String?
+    @Published private(set) var windowCloseMessage: String?
 
     let permissions = PermissionsManager()
     let launchAtLogin = LaunchAtLoginManager()
@@ -118,14 +140,18 @@ final class StageController: ObservableObject {
     private let discoveryService = WindowDiscoveryService()
     private let actionService = WindowActionService()
     private let badgeService = DockBadgeService()
+    private let notificationMonitor = NotificationBannerMonitor()
     private let layoutEngine = OrbitLayoutEngine()
     private let hotKeyManager = GlobalHotKeyManager()
 
     private var panels: [CGWindowID: ThumbnailPanel] = [:]
     private var knownWindows: [CGWindowID: WindowInfo] = [:]
+    private var lastPersistedWindowRecords: [PersistedWindowRecord] = []
     private var badgeByPID: [pid_t: String] = [:]
+    private var notificationUnreadByPID: [pid_t: Int] = [:]
     private var hiddenPIDs: Set<pid_t> = []
     private var pendingHidePIDs: Set<pid_t> = []
+    private var closingWindowIDs: Set<CGWindowID> = []
     private var coStageWindowIDs: Set<CGWindowID> = []
     private var rememberedSizes: [String: CGSize] = [:]
     private var pinnedAppNames: [String: String] = [:]
@@ -133,8 +159,13 @@ final class StageController: ObservableObject {
 
     private var lastActiveWindow: WindowInfo?
     private var hoveredWindowID: CGWindowID?
+    private var expandedStackPID: pid_t?
+    private var stackCollapseWorkItem: DispatchWorkItem?
     private var draggedWindowID: CGWindowID?
     private var isSwitchingWindow: Bool = false
+    private var switchID = UUID()
+    private var stageSession = UUID()
+    private var centerTarget: NSRunningApplication?
 
     private var syncTimer: Timer?
     private var badgeTimer: Timer?
@@ -173,6 +204,9 @@ final class StageController: ObservableObject {
         }
         if defaults.object(forKey: "OrbitStage.rememberAppSizes") != nil {
             self.rememberAppSizes = defaults.bool(forKey: "OrbitStage.rememberAppSizes")
+        }
+        if defaults.object(forKey: "OrbitStage.enableTopBottomSlots") != nil {
+            self.enableTopBottomSlots = defaults.bool(forKey: "OrbitStage.enableTopBottomSlots")
         }
         if defaults.object(forKey: "OrbitStage.enable3DPerspective") != nil {
             self.enable3DPerspective = defaults.bool(forKey: "OrbitStage.enable3DPerspective")
@@ -214,6 +248,66 @@ final class StageController: ObservableObject {
             encoded[k] = [Double(v.width), Double(v.height)]
         }
         UserDefaults.standard.set(encoded, forKey: "OrbitStage.rememberedSizes")
+    }
+
+    private func restorePersistedWindows() {
+        guard let data = UserDefaults.standard.data(forKey: "OrbitStage.persistedWindows"),
+              let records = try? JSONDecoder().decode([PersistedWindowRecord].self, from: data) else {
+            return
+        }
+        lastPersistedWindowRecords = records
+        let aliveIDs = discoveryService.fetchAllAliveWindowIDs()
+        for rec in records {
+            let wid = CGWindowID(rec.id)
+            let pid = pid_t(rec.pid)
+            guard aliveIDs.contains(wid),
+                  let app = NSRunningApplication(processIdentifier: pid),
+                  !app.isTerminated else {
+                continue
+            }
+            if let bid = rec.bundleID,
+               ignoredBundleIDs.contains(bid) || WindowDiscoveryService.builtInIgnoredBundleIDs.contains(bid) {
+                continue
+            }
+            if knownWindows[wid] == nil {
+                knownWindows[wid] = WindowInfo(
+                    id: wid,
+                    pid: pid,
+                    bundleID: rec.bundleID ?? app.bundleIdentifier,
+                    appName: rec.appName,
+                    title: rec.title,
+                    frame: NSRect(x: rec.x, y: rec.y, width: rec.width, height: rec.height),
+                    isActive: false
+                )
+            }
+            if app.isHidden {
+                hiddenPIDs.insert(pid)
+            }
+        }
+    }
+
+    private func persistKnownWindowsIfChanged() {
+        guard !knownWindows.isEmpty else { return }
+        let records = knownWindows.values
+            .sorted { $0.id < $1.id }
+            .map { w in
+                PersistedWindowRecord(
+                    id: UInt32(w.id),
+                    pid: Int32(w.pid),
+                    bundleID: w.bundleID,
+                    appName: w.appName,
+                    title: w.title,
+                    x: Double(w.frame.origin.x),
+                    y: Double(w.frame.origin.y),
+                    width: Double(w.frame.size.width),
+                    height: Double(w.frame.size.height)
+                )
+            }
+        guard records != lastPersistedWindowRecords else { return }
+        if let data = try? JSONEncoder().encode(records) {
+            UserDefaults.standard.set(data, forKey: "OrbitStage.persistedWindows")
+            lastPersistedWindowRecords = records
+        }
     }
 
     var pinnedAppEntries: [PinnedAppEntry] {
@@ -280,8 +374,15 @@ final class StageController: ObservableObject {
         zenMode.toggle()
     }
 
+    func captureCenterTarget() {
+        if let app = NSWorkspace.shared.frontmostApplication,
+           app.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            centerTarget = app
+        }
+    }
+
     func centerCurrentWindowNow() {
-        actionService.centerFrontmostWindow()
+        actionService.centerFrontmostWindow(in: centerTarget)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
             self?.syncLayout(animated: true)
         }
@@ -307,7 +408,7 @@ final class StageController: ObservableObject {
     private func focusWindow(on edge: DockEdge) {
         guard isEnabled else { return }
         let candidates = layoutEngine.windowIDs(on: edge)
-        guard let targetID = candidates.first else { return }
+        guard let targetID = candidates.first(where: { panels[$0] != nil }) else { return }
         handleSelect(windowID: targetID, isShiftHeld: false)
     }
 
@@ -321,7 +422,11 @@ final class StageController: ObservableObject {
         stopTimersAndObservers()
         permissions.refresh()
         launchAtLogin.refresh()
+        restorePersistedWindows()
         installWorkspaceObservers()
+        notificationMonitor.start { [weak self] tokens in
+            self?.handleNotificationBanner(tokens: tokens)
+        }
         syncLayout(animated: false)
         captureMissingThumbnails()
         refreshDockBadges()
@@ -340,6 +445,7 @@ final class StageController: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.permissions.refresh()
+                self.notificationMonitor.attachIfNeeded()
                 self.refreshDockBadges()
                 if !self.hideOtherApps {
                     self.captureVisibleThumbnailsIfNeeded()
@@ -351,7 +457,11 @@ final class StageController: ObservableObject {
     }
 
     func stop() {
+        stageSession = UUID()
+        switchID = UUID()
+        isSwitchingWindow = false
         stopTimersAndObservers()
+        notificationMonitor.stop()
         unhideAllHiddenApps()
         for panel in panels.values {
             panel.orderOut(nil)
@@ -359,9 +469,13 @@ final class StageController: ObservableObject {
         }
         panels.removeAll()
         knownWindows.removeAll()
-        pendingHidePIDs.removeAll()
+        notificationUnreadByPID.removeAll()
+        closingWindowIDs.removeAll()
         coStageWindowIDs.removeAll()
         hoveredWindowID = nil
+        expandedStackPID = nil
+        stackCollapseWorkItem?.cancel()
+        stackCollapseWorkItem = nil
         trackedWindowCount = 0
     }
 
@@ -413,7 +527,11 @@ final class StageController: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                guard let self, !self.isSwitchingWindow else { return }
+                guard let self else { return }
+                if let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier {
+                    self.notificationUnreadByPID.removeValue(forKey: frontPID)
+                }
+                guard !self.isSwitchingWindow else { return }
                 self.syncLayout(animated: true)
                 self.captureMissingThumbnails()
                 self.scheduleFollowUpSyncs()
@@ -427,6 +545,7 @@ final class StageController: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
+                self.notificationMonitor.attachIfNeeded()
                 self.syncLayout(animated: true)
                 self.scheduleFollowUpSyncs()
             }
@@ -491,6 +610,7 @@ final class StageController: ObservableObject {
         var config = OrbitLayoutConfig()
         config.cardSize = sizePreset.size
         config.activeClearance = CGFloat(activeClearance)
+        config.enableTopBottomSlots = enableTopBottomSlots
         return config
     }
 
@@ -503,9 +623,10 @@ final class StageController: ObservableObject {
         )
         let aliveIDs = discoveryService.fetchAllAliveWindowIDs()
 
-        if let active {
+        if let active, !closingWindowIDs.contains(active.id) {
             knownWindows[active.id] = active
             hiddenPIDs.remove(active.pid)
+            notificationUnreadByPID.removeValue(forKey: active.pid)
 
             // Record user's preferred window size for this app (only when not in Co-Stage split)
             if rememberAppSizes, coStageWindowIDs.isEmpty, let bundleID = active.bundleID {
@@ -521,7 +642,7 @@ final class StageController: ObservableObject {
                 }
             }
         }
-        for w in onScreenOthers {
+        for w in onScreenOthers where !closingWindowIDs.contains(w.id) {
             knownWindows[w.id] = w
         }
 
@@ -539,9 +660,12 @@ final class StageController: ObservableObject {
             guard let app = NSRunningApplication(processIdentifier: info.pid), !app.isTerminated else {
                 return false
             }
-            // If this app is currently visible (not hidden), drop any stale/phantom window IDs not in AXStandardWindows
-            if !app.isHidden, let validSet = visibleValidIDsByPID[info.pid], !validSet.contains(id) {
-                return false
+            // If this app is currently visible (not hidden), drop any stale/phantom/closed window IDs not in AXStandardWindows
+            if !app.isHidden {
+                let validSet = visibleValidIDsByPID[info.pid] ?? []
+                if !validSet.contains(id) {
+                    return false
+                }
             }
             return true
         }
@@ -556,56 +680,6 @@ final class StageController: ObservableObject {
 
         if let activePID = active?.pid {
             attachAXObserverIfNeeded(for: activePID)
-        }
-
-        // Determine protected PIDs that must NOT be hidden:
-        // active window, co-stage partner windows, and user's pinned-visible whitelist apps
-        var protectedPIDs = Set<pid_t>()
-        if let active { protectedPIDs.insert(active.pid) }
-        for wid in coStageWindowIDs {
-            if let pid = knownWindows[wid]?.pid {
-                protectedPIDs.insert(pid)
-            }
-        }
-        for w in onScreenOthers {
-            if let bid = w.bundleID, pinnedVisibleBundleIDs.contains(bid) {
-                protectedPIDs.insert(w.pid)
-            }
-        }
-
-        // Hide other visible apps (capture their thumbnails BEFORE hiding)
-        if hideOtherApps, !isSwitchingWindow, active != nil {
-            let pidsToHide = Set(onScreenOthers.map(\.pid))
-                .subtracting(protectedPIDs)
-                .subtracting(pendingHidePIDs)
-
-            if !pidsToHide.isEmpty {
-                let windowsToCaptureFirst = onScreenOthers
-                    .filter { pidsToHide.contains($0.pid) && !captureService.hasCachedImage(for: $0.id) }
-                    .map(\.id)
-
-                if !windowsToCaptureFirst.isEmpty && CGPreflightScreenCaptureAccess() {
-                    pendingHidePIDs.formUnion(pidsToHide)
-                    let cardSize = sizePreset.size
-                    Task { @MainActor in
-                        let updated = await self.captureService.captureImmediately(
-                            windowIDs: windowsToCaptureFirst,
-                            targetSize: cardSize
-                        )
-                        for (id, panel) in self.panels {
-                            if let img = updated[id] {
-                                panel.model.thumbnail = img
-                            }
-                        }
-                        self.pendingHidePIDs.subtract(pidsToHide)
-                        if self.isEnabled && self.hideOtherApps {
-                            self.hideApps(pidsToHide, excluding: protectedPIDs)
-                        }
-                    }
-                } else {
-                    hideApps(pidsToHide, excluding: protectedPIDs)
-                }
-            }
         }
 
         guard let targetScreen = screenFor(activeWindow: active) else { return }
@@ -636,21 +710,35 @@ final class StageController: ObservableObject {
             return targetScreen.frame.contains(center)
         }
 
-        trackedWindowCount = screenWindows.count
-
         let allKnownIDs = Set(knownWindows.keys)
+        let allKnownPIDs = Set(knownWindows.values.map(\.pid))
+        notificationUnreadByPID = notificationUnreadByPID.filter { allKnownPIDs.contains($0.key) }
+        if let expandedPID = expandedStackPID,
+           screenWindows.filter({ $0.pid == expandedPID }).count <= 1 {
+            expandedStackPID = nil
+        }
         let placements = layoutEngine.computePlacements(
             for: screenWindows,
             allAliveWindowIDs: allKnownIDs,
+            allAlivePIDs: allKnownPIDs,
             activeFrame: anchorFrame,
             hoveredWindowID: hoveredWindowID,
+            expandedStackPID: expandedStackPID,
             draggedWindowID: draggedWindowID,
             on: targetScreen,
             config: currentLayoutConfig()
         )
 
+        var metaByPID: [pid_t: (bundleID: String?, appName: String)] = [:]
+        for info in knownWindows.values where metaByPID[info.pid] == nil {
+            metaByPID[info.pid] = (info.bundleID, info.appName)
+        }
+        layoutEngine.persistCurrentLayout(metaByPID: metaByPID)
+        persistKnownWindowsIfChanged()
+
         let windowByID = Dictionary(uniqueKeysWithValues: screenWindows.map { ($0.id, $0) })
         let validIDs = Set(placements.map(\.windowID))
+        trackedWindowCount = validIDs.count
 
         for (id, panel) in panels where !validIDs.contains(id) {
             panel.orderOut(nil)
@@ -667,7 +755,7 @@ final class StageController: ObservableObject {
             guard let info = windowByID[placement.windowID] else { continue }
             let cachedThumb = captureService.cachedImage(for: info.id)
             let appIcon = discoveryService.icon(for: info.pid)
-            let badge = badgeByPID[info.pid]
+            let badge = effectiveBadge(for: info.pid)
             let isPinned = info.bundleID.map { pinnedVisibleBundleIDs.contains($0) } ?? false
 
             if let existing = panels[info.id] {
@@ -679,8 +767,12 @@ final class StageController: ObservableObject {
                     enable3DPerspective: enable3DPerspective,
                     isPinnedVisible: isPinned,
                     badgeLabel: badge,
-                    isPushedOut: placement.isPushedOut
+                    isPushedOut: placement.isPushedOut,
+                    stackIndex: placement.stackIndex,
+                    stackCount: placement.stackCount,
+                    isStackExpanded: placement.isStackExpanded
                 )
+                existing.setStackElevated(placement.isStackExpanded)
                 if draggedWindowID != info.id {
                     existing.moveTo(placement.frame, animated: animated)
                 }
@@ -731,33 +823,101 @@ final class StageController: ObservableObject {
                     enable3DPerspective: enable3DPerspective,
                     isPinnedVisible: isPinned,
                     initialFrame: placement.frame,
+                    stackIndex: placement.stackIndex,
+                    stackCount: placement.stackCount,
+                    isStackExpanded: placement.isStackExpanded,
                     callbacks: callbacks
                 )
                 panel.model.badgeLabel = badge
                 panel.model.isPushedOut = placement.isPushedOut
+                panel.setStackElevated(placement.isStackExpanded)
                 panel.setZenHidden(zenMode, animated: false)
                 panel.orderFrontRegardless()
                 panels[info.id] = panel
             }
         }
 
+        // Enforce front-to-back z-ordering for multi-window stacks (stackIndex 0 always on top)
+        for placement in placements where placement.stackCount > 1 {
+            if placement.stackIndex == 0, let frontPanel = panels[placement.windowID] {
+                let peers = placements
+                    .filter { $0.pid == placement.pid && $0.stackIndex > 0 }
+                    .sorted { $0.stackIndex > $1.stackIndex }
+                for peer in peers {
+                    panels[peer.windowID]?.orderFrontRegardless()
+                }
+                frontPanel.orderFrontRegardless()
+            }
+        }
+
+        syncHiddenApps(visibleWindows: onScreenOthers)
         if hasNewPanels {
             captureMissingThumbnails()
         }
     }
 
-    private func hideApps(_ pids: Set<pid_t>, excluding protectedPIDs: Set<pid_t>) {
-        let ownPID = ProcessInfo.processInfo.processIdentifier
-        for pid in pids {
-            if pid == ownPID || protectedPIDs.contains(pid) { continue }
-            if let app = NSRunningApplication(processIdentifier: pid), !app.isHidden, !app.isTerminated {
-                if let bid = app.bundleIdentifier,
-                   pinnedVisibleBundleIDs.contains(bid)
-                    || ignoredBundleIDs.contains(bid)
-                    || WindowDiscoveryService.builtInIgnoredBundleIDs.contains(bid) {
-                    continue
-                }
-                app.hide()
+    private func pidsWithCompleteThumbnailCoverage() -> Set<pid_t> {
+        let windowsByPID = Dictionary(grouping: knownWindows.values, by: \.pid)
+        return Set(windowsByPID.compactMap { pid, windows in
+            windows.allSatisfy { panels[$0.id] != nil } ? pid : nil
+        })
+    }
+
+    private func syncHiddenApps(visibleWindows: [WindowInfo]) {
+        guard hideOtherApps, !isSwitchingWindow else { return }
+
+        let coveredPIDs = pidsWithCompleteThumbnailCoverage()
+        for pid in hiddenPIDs.subtracting(coveredPIDs) {
+            NSRunningApplication(processIdentifier: pid)?.unhide()
+            hiddenPIDs.remove(pid)
+        }
+        guard lastActiveWindow != nil else { return }
+
+        let candidates = Set(visibleWindows.map(\.pid))
+            .intersection(coveredPIDs)
+            .subtracting(pendingHidePIDs)
+        guard !candidates.isEmpty else { return }
+        let missing = visibleWindows.filter {
+            candidates.contains($0.pid) && !captureService.hasCachedImage(for: $0.id)
+        }
+        guard !missing.isEmpty, CGPreflightScreenCaptureAccess() else {
+            hideCoveredApps(candidates)
+            return
+        }
+
+        let capturingPIDs = Set(missing.map(\.pid))
+        hideCoveredApps(candidates.subtracting(capturingPIDs))
+        pendingHidePIDs.formUnion(capturingPIDs)
+        let cardSize = sizePreset.size
+        let session = stageSession
+        let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        Task { @MainActor in
+            let images = await captureService.captureImmediately(windowIDs: missing.map(\.id), targetSize: cardSize)
+            pendingHidePIDs.subtract(capturingPIDs)
+            guard stageSession == session,
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == frontmostPID else { return }
+            for (id, image) in images {
+                panels[id]?.model.thumbnail = image
+            }
+            hideCoveredApps(capturingPIDs)
+        }
+    }
+
+    private func hideCoveredApps(_ candidates: Set<pid_t>) {
+        guard isEnabled, hideOtherApps, !isSwitchingWindow else { return }
+        let closingPIDs = Set(closingWindowIDs.compactMap { knownWindows[$0]?.pid })
+        for pid in candidates.intersection(pidsWithCompleteThumbnailCoverage()).subtracting(closingPIDs) {
+            guard pid != ProcessInfo.processInfo.processIdentifier,
+                  pid != NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                  pid != lastActiveWindow?.pid,
+                  let app = NSRunningApplication(processIdentifier: pid),
+                  !app.isHidden, !app.isTerminated else { continue }
+            if let bid = app.bundleIdentifier,
+               pinnedVisibleBundleIDs.contains(bid) || ignoredBundleIDs.contains(bid)
+                || WindowDiscoveryService.builtInIgnoredBundleIDs.contains(bid) {
+                continue
+            }
+            if app.hide() {
                 hiddenPIDs.insert(pid)
             }
         }
@@ -769,20 +929,24 @@ final class StageController: ObservableObject {
             return
         }
 
-        guard let targetWindow = knownWindows[windowID] else { return }
+        guard isEnabled, let targetWindow = knownWindows[windowID] else { return }
         let previousActive = lastActiveWindow
         let previousCoStage = coStageWindowIDs
         let targetScreen = screenFor(activeWindow: previousActive) ?? NSScreen.main ?? NSScreen.screens.first
 
         coStageWindowIDs.removeAll()
         hoveredWindowID = nil
-        isSwitchingWindow = true
+        expandedStackPID = nil
+        stackCollapseWorkItem?.cancel()
+        stackCollapseWorkItem = nil
+        let requestID = beginSwitch()
+        let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
 
         let cardSize = sizePreset.size
-        let shouldHideOld = hideOtherApps
         let preferredSize = rememberAppSizes ? targetWindow.bundleID.flatMap { rememberedSizes[$0] } : nil
 
         Task { @MainActor in
+            guard switchID == requestID else { return }
             var outgoingIDs: [CGWindowID] = []
             if let prev = previousActive, prev.id != targetWindow.id {
                 outgoingIDs.append(prev.id)
@@ -791,44 +955,36 @@ final class StageController: ObservableObject {
                 outgoingIDs.append(wid)
             }
 
-            if !outgoingIDs.isEmpty {
+            if hideOtherApps, !outgoingIDs.isEmpty {
                 let updated = await captureService.captureImmediately(windowIDs: outgoingIDs, targetSize: cardSize)
+                guard switchID == requestID else { return }
                 for (id, img) in updated {
                     panels[id]?.model.thumbnail = img
                 }
             }
 
-            hiddenPIDs.remove(targetWindow.pid)
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == frontmostPID,
+                  knownWindows[windowID] != nil else {
+                finishSwitch(requestID)
+                return
+            }
             actionService.focusAndOptionallyCenter(
                 window: targetWindow,
                 shouldCenter: centerOnClick,
                 preferredSize: preferredSize,
                 targetScreen: targetScreen
-            )
-
-            if shouldHideOld {
-                var pidsToHide = Set<pid_t>()
-                if let prev = previousActive, prev.pid != targetWindow.pid {
-                    pidsToHide.insert(prev.pid)
-                }
-                for wid in previousCoStage {
-                    if let pid = knownWindows[wid]?.pid, pid != targetWindow.pid {
-                        pidsToHide.insert(pid)
-                    }
-                }
-                hideApps(pidsToHide, excluding: [targetWindow.pid])
+            ) { [weak self] in
+                self?.switchID == requestID
             }
 
             try? await Task.sleep(nanoseconds: 140_000_000)
-            self.isSwitchingWindow = false
-            self.syncLayout(animated: true)
-            self.captureMissingThumbnails()
+            finishSwitch(requestID)
         }
     }
 
     /// Shift + Click or Context Menu: place active window and clicked window side-by-side in the center!
     private func handleCoStage(with windowID: CGWindowID) {
-        guard let partnerWindow = knownWindows[windowID] else { return }
+        guard isEnabled, let partnerWindow = knownWindows[windowID] else { return }
         guard let activeWindow = lastActiveWindow, activeWindow.id != partnerWindow.id else {
             handleSelect(windowID: windowID, isShiftHeld: false)
             return
@@ -836,54 +992,156 @@ final class StageController: ObservableObject {
         guard let targetScreen = screenFor(activeWindow: activeWindow) else { return }
 
         hoveredWindowID = nil
-        isSwitchingWindow = true
+        let requestID = beginSwitch()
         coStageWindowIDs = [activeWindow.id, partnerWindow.id]
 
         Task { @MainActor in
-            hiddenPIDs.remove(partnerWindow.pid)
+            guard switchID == requestID else { return }
             actionService.arrangeSideBySide(leftWindow: activeWindow, rightWindow: partnerWindow, on: targetScreen)
 
             try? await Task.sleep(nanoseconds: 140_000_000)
-            self.isSwitchingWindow = false
-            self.syncLayout(animated: true)
-            self.captureMissingThumbnails()
+            finishSwitch(requestID)
         }
     }
 
     /// Spring-loaded drag hover: surface the hovered thumbnail's window without hiding the source window mid-drag.
     private func handleSpringLoad(windowID: CGWindowID) {
-        guard let targetWindow = knownWindows[windowID] else { return }
+        guard isEnabled, let targetWindow = knownWindows[windowID] else { return }
         let targetScreen = screenFor(activeWindow: lastActiveWindow)
-        isSwitchingWindow = true
+        let requestID = beginSwitch()
 
         Task { @MainActor in
-            hiddenPIDs.remove(targetWindow.pid)
+            guard switchID == requestID else { return }
             let preferredSize = rememberAppSizes ? targetWindow.bundleID.flatMap { rememberedSizes[$0] } : nil
             actionService.focusAndOptionallyCenter(
                 window: targetWindow,
                 shouldCenter: centerOnClick,
                 preferredSize: preferredSize,
                 targetScreen: targetScreen
-            )
+            ) { [weak self] in
+                self?.switchID == requestID
+            }
             try? await Task.sleep(nanoseconds: 400_000_000)
-            self.isSwitchingWindow = false
-            self.syncLayout(animated: true)
+            finishSwitch(requestID)
         }
     }
 
+    private func beginSwitch() -> UUID {
+        switchID = UUID()
+        isSwitchingWindow = true
+        return switchID
+    }
+
+    private func finishSwitch(_ requestID: UUID) {
+        guard switchID == requestID else { return }
+        isSwitchingWindow = false
+        syncLayout(animated: true)
+        captureMissingThumbnails()
+    }
+
+    private func isWindowStillOpen(_ window: WindowInfo) -> Bool {
+        if let existsInAX = actionService.windowExistsInAX(window) {
+            return existsInAX
+        }
+        return discoveryService.fetchAllAliveWindowIDs().contains(window.id)
+    }
+
     private func handleCloseWindow(windowID: CGWindowID) {
-        guard let window = knownWindows[windowID] else { return }
-        _ = actionService.closeWindow(window)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-            self?.syncLayout(animated: true)
+        guard isEnabled, let window = knownWindows[windowID],
+              closingWindowIDs.insert(windowID).inserted else { return }
+        windowCloseMessage = nil
+        let session = stageSession
+        let previousFrontApp = NSWorkspace.shared.frontmostApplication
+
+        Task { @MainActor in
+            guard stageSession == session else { return }
+            let targetApp = NSRunningApplication(processIdentifier: window.pid)
+            let wasHidden = targetApp?.isHidden ?? false
+
+            var result = actionService.closeWindow(window)
+            if result == .permissionRequired {
+                permissions.refresh()
+                windowCloseMessage = L10n.t("Allow Accessibility to close windows from thumbnails.", "请授予辅助功能权限，以便从缩略图关闭窗口。")
+                closingWindowIDs.remove(windowID)
+                return
+            }
+
+            // If the target app is hidden and AX close failed/unavailable, unhide briefly and retry AX close
+            if result != .requested, let app = targetApp, app.isHidden, !app.isTerminated {
+                _ = app.unhide()
+                for _ in 0..<4 where result != .requested {
+                    try? await Task.sleep(nanoseconds: 80_000_000)
+                    guard stageSession == session else { return }
+                    result = actionService.closeWindow(window)
+                }
+            }
+
+            if result == .requested {
+                try? await Task.sleep(nanoseconds: 220_000_000)
+                guard stageSession == session else { return }
+            }
+
+            var stillExists = isWindowStillOpen(window)
+
+            // Fallback for custom-chrome / Qt / WeChat / Electron windows that ignore background AXPress:
+            // suppress auto-hide observers while briefly surfacing the exact window, waiting for macOS activation,
+            // retrying AX close / posting Cmd+W, then restoring previous frontmost app.
+            if stillExists {
+                let wasSwitching = isSwitchingWindow
+                isSwitchingWindow = true
+                if actionService.surfaceWindowForClose(window) {
+                    try? await Task.sleep(nanoseconds: 180_000_000)
+                    guard stageSession == session else {
+                        isSwitchingWindow = wasSwitching
+                        return
+                    }
+                    if actionService.sendCmdWIfFrontmost(for: window) {
+                        try? await Task.sleep(nanoseconds: 240_000_000)
+                        guard stageSession == session else {
+                            isSwitchingWindow = wasSwitching
+                            return
+                        }
+                        stillExists = isWindowStillOpen(window)
+                    }
+                }
+                if let prev = previousFrontApp,
+                   !prev.isTerminated,
+                   prev.processIdentifier != window.pid,
+                   prev.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+                    NSApp.yieldActivation(to: prev)
+                    prev.activate()
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                }
+                isSwitchingWindow = wasSwitching
+            }
+
+            if !stillExists {
+                knownWindows.removeValue(forKey: windowID)
+                if wasHidden, hideOtherApps, let app = targetApp, !app.isTerminated,
+                   app.processIdentifier != previousFrontApp?.processIdentifier {
+                    if app.hide() {
+                        hiddenPIDs.insert(window.pid)
+                    }
+                }
+            } else {
+                windowCloseMessage = L10n.t("Could not close this window. Open it and close it in its app.", "无法关闭此窗口。请切换到该窗口，再从原 App 关闭。")
+            }
+
+            closingWindowIDs.remove(windowID)
+            syncLayout(animated: true)
         }
     }
 
     private func handleDragChanged(windowID: CGWindowID, screenCenter: NSPoint) {
         draggedWindowID = windowID
-        guard let screen = screenFor(activeWindow: lastActiveWindow) else { return }
+        expandedStackPID = nil
+        stackCollapseWorkItem?.cancel()
+        stackCollapseWorkItem = nil
+        guard let window = knownWindows[windowID],
+              let screen = screenFor(activeWindow: lastActiveWindow) else { return }
         let changed = layoutEngine.moveWindow(
             windowID,
+            pid: window.pid,
             toNearestSlotFor: screenCenter,
             activeFrame: lastActiveWindow?.frame,
             on: screen,
@@ -895,9 +1153,11 @@ final class StageController: ObservableObject {
     }
 
     private func handleDragEnded(windowID: CGWindowID, screenCenter: NSPoint) {
-        if let screen = screenFor(activeWindow: lastActiveWindow) {
+        if let window = knownWindows[windowID],
+           let screen = screenFor(activeWindow: lastActiveWindow) {
             layoutEngine.moveWindow(
                 windowID,
+                pid: window.pid,
                 toNearestSlotFor: screenCenter,
                 activeFrame: lastActiveWindow?.frame,
                 on: screen,
@@ -909,12 +1169,126 @@ final class StageController: ObservableObject {
     }
 
     private func handleHover(windowID: CGWindowID, isHovering: Bool) {
+        let hoveredPID = knownWindows[windowID]?.pid
+
         if isHovering {
             hoveredWindowID = windowID
-        } else if hoveredWindowID == windowID {
-            hoveredWindowID = nil
+            stackCollapseWorkItem?.cancel()
+            stackCollapseWorkItem = nil
+
+            if let pid = hoveredPID {
+                let stackPanelCount = panels.values.filter { $0.model.windowInfo.pid == pid }.count
+                if stackPanelCount > 1 {
+                    expandedStackPID = pid
+                } else {
+                    expandedStackPID = nil
+                }
+            }
+            syncLayout(animated: true)
+        } else {
+            if hoveredWindowID == windowID {
+                hoveredWindowID = nil
+            }
+            if let pid = hoveredPID, expandedStackPID == pid {
+                // Grace delay so moving the cursor across the small gap between expanded cards keeps the fan open
+                stackCollapseWorkItem?.cancel()
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    if let currentHovered = self.hoveredWindowID,
+                       self.knownWindows[currentHovered]?.pid == pid {
+                        return
+                    }
+                    if self.expandedStackPID == pid {
+                        self.expandedStackPID = nil
+                        self.syncLayout(animated: true)
+                    }
+                }
+                stackCollapseWorkItem = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.28, execute: work)
+            } else {
+                syncLayout(animated: true)
+            }
         }
-        syncLayout(animated: true)
+    }
+
+    private func effectiveBadge(for pid: pid_t) -> String? {
+        if let dockBadge = badgeByPID[pid], !dockBadge.isEmpty {
+            return dockBadge
+        }
+        if let unread = notificationUnreadByPID[pid], unread > 0 {
+            return unread > 99 ? "99+" : "\(unread)"
+        }
+        return nil
+    }
+
+    private func handleNotificationBanner(tokens: [String]) {
+        guard isEnabled, !tokens.isEmpty else { return }
+
+        let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let activePID = lastActiveWindow?.pid
+
+        // Build candidate app names for each tracked background PID
+        var namesByPID: [pid_t: [String]] = [:]
+        for info in knownWindows.values {
+            let pid = info.pid
+            guard pid != frontmostPID, pid != activePID else { continue }
+            var names = namesByPID[pid] ?? []
+            if !info.appName.isEmpty && !names.contains(info.appName) {
+                names.append(info.appName)
+            }
+            if let app = NSRunningApplication(processIdentifier: pid) {
+                if let loc = app.localizedName, !loc.isEmpty, !names.contains(loc) {
+                    names.append(loc)
+                }
+                if let bundleName = app.bundleURL?.deletingPathExtension().lastPathComponent,
+                   !bundleName.isEmpty, !names.contains(bundleName) {
+                    names.append(bundleName)
+                }
+            }
+            namesByPID[pid] = names
+        }
+
+        // Match longest app name first so short names don't falsely collide
+        let candidates: [(pid: pid_t, name: String)] = namesByPID
+            .flatMap { pid, names in names.map { (pid: pid, name: $0) } }
+            .sorted { $0.name.count > $1.name.count }
+
+        let loweredTokens = tokens.map { $0.lowercased() }
+        var matchedPID: pid_t?
+
+        // Pass 1: exact token match (e.g. AXStaticText "Claude" / "Antigravity" / "Codex")
+        for candidate in candidates {
+            let needle = candidate.name.lowercased()
+            if loweredTokens.contains(needle) {
+                matchedPID = candidate.pid
+                break
+            }
+        }
+
+        // Pass 2: prefix match with word/punctuation boundary (e.g. "Claude, Task finished")
+        if matchedPID == nil {
+            let boundaries: [String] = [",", "，", " ", ":", "：", "—", "-", "|", "通知", "notification"]
+            outer: for candidate in candidates {
+                let needle = candidate.name.lowercased()
+                guard needle.count >= 2 else { continue }
+                for token in loweredTokens where token.hasPrefix(needle) {
+                    let remainder = String(token.dropFirst(needle.count))
+                    if remainder.isEmpty || boundaries.contains(where: { remainder.hasPrefix($0) }) {
+                        matchedPID = candidate.pid
+                        break outer
+                    }
+                }
+            }
+        }
+
+        guard let pid = matchedPID else { return }
+        notificationUnreadByPID[pid, default: 0] += 1
+        let updatedBadge = effectiveBadge(for: pid)
+
+        for panel in panels.values where panel.model.windowInfo.pid == pid {
+            panel.model.badgeLabel = updatedBadge
+            panel.model.triggerPulse()
+        }
     }
 
     private func refreshDockBadges() {
@@ -926,12 +1300,12 @@ final class StageController: ObservableObject {
 
         for panel in panels.values {
             let pid = panel.model.windowInfo.pid
-            let newBadge = latest[pid]
-            let oldBadge = previous[pid]
+            let newBadge = effectiveBadge(for: pid)
+            let oldDockBadge = previous[pid]
 
             if panel.model.badgeLabel != newBadge {
                 panel.model.badgeLabel = newBadge
-                if shouldPulse(old: oldBadge, new: newBadge) {
+                if shouldPulse(old: oldDockBadge, new: latest[pid]) {
                     panel.model.triggerPulse()
                 }
             }

@@ -31,7 +31,8 @@ final class WindowActionService {
         window: WindowInfo,
         shouldCenter: Bool,
         preferredSize: CGSize? = nil,
-        targetScreen: NSScreen? = nil
+        targetScreen: NSScreen? = nil,
+        isCurrent: @escaping () -> Bool = { true }
     ) {
         var wasHidden = false
         let runningApp = NSRunningApplication(processIdentifier: window.pid)
@@ -62,7 +63,7 @@ final class WindowActionService {
         var didTryReopen = false
 
         let applyFocusAndPosition = { [weak self] in
-            guard let self else { return }
+            guard let self, isCurrent() else { return }
             guard let axWindow = self.findAXWindow(for: window) else {
                 // Stubborn apps like WeChat/Qt may close/hide their main window even when running;
                 // trigger a Dock-click equivalent reopen once to force their main window back.
@@ -143,23 +144,174 @@ final class WindowActionService {
         }
     }
 
-    /// Closes a specific window via its AXCloseButton without needing to focus it.
-    func closeWindow(_ window: WindowInfo) -> Bool {
-        guard AXIsProcessTrusted() else { return false }
-        guard let axWindow = findAXWindow(for: window) else { return false }
+    enum CloseResult {
+        case requested
+        case permissionRequired
+        case windowUnavailable
+        case rejected
+    }
 
-        var closeBtnRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(axWindow, kAXCloseButtonAttribute as CFString, &closeBtnRef) == .success,
-           let closeBtnRef {
-            let closeBtn = closeBtnRef as! AXUIElement
-            return AXUIElementPerformAction(closeBtn, kAXPressAction as CFString) == .success
+    func windowExistsInAX(_ window: WindowInfo) -> Bool? {
+        guard AXIsProcessTrusted() else { return nil }
+        let appElement = AXUIElementCreateApplication(window.pid)
+        var windowsRef: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef)
+        guard status == .success, let axWindows = windowsRef as? [AXUIElement] else {
+            return nil
+        }
+        for candidate in axWindows {
+            var candidateID: CGWindowID = 0
+            if _AXUIElementGetWindow(candidate, &candidateID) == .success, candidateID == window.id {
+                return true
+            }
         }
         return false
     }
 
-    func centerFrontmostWindow() {
+    func closeWindow(_ window: WindowInfo) -> CloseResult {
+        guard AXIsProcessTrusted() else {
+            NSLog("[OrbitStage] closeWindow(\(window.appName) id=\(window.id)): AXIsProcessTrusted == false")
+            return .permissionRequired
+        }
+        guard let axWindow = findAXWindowForClose(window) else {
+            NSLog("[OrbitStage] closeWindow(\(window.appName) id=\(window.id)): windowUnavailable in AX")
+            return .windowUnavailable
+        }
+
+        // Strategy 1: Standard kAXCloseButtonAttribute or nested AXCloseButton -> kAXPressAction
+        if pressCloseButton(on: axWindow) {
+            NSLog("[OrbitStage] closeWindow(\(window.appName) id=\(window.id)): pressed AXCloseButton")
+            return .requested
+        }
+
+        // Strategy 2: Direct "AXClose" action on the window itself (supported by some custom/Qt windows)
+        if AXUIElementPerformAction(axWindow, "AXClose" as CFString) == .success {
+            NSLog("[OrbitStage] closeWindow(\(window.appName) id=\(window.id)): performed AXClose")
+            return .requested
+        }
+
+        NSLog("[OrbitStage] closeWindow(\(window.appName) id=\(window.id)): AX close rejected")
+        return .rejected
+    }
+
+    /// Surfaces and focuses the exact target window so the caller can await activation
+    /// before retrying AX close or posting Cmd+W.
+    func surfaceWindowForClose(_ window: WindowInfo) -> Bool {
+        guard AXIsProcessTrusted() else { return false }
+        guard let app = NSRunningApplication(processIdentifier: window.pid), !app.isTerminated else {
+            return false
+        }
+        if app.isHidden {
+            app.unhide()
+        }
+        NSApp.yieldActivation(to: app)
+        app.activate()
+        if let axWindow = findAXWindowForClose(window) {
+            AXUIElementPerformAction(axWindow, kAXRaiseAction as CFString)
+            AXUIElementSetAttributeValue(axWindow, kAXMainAttribute as CFString, kCFBooleanTrue)
+            AXUIElementSetAttributeValue(axWindow, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        }
+        return true
+    }
+
+    /// Posts Cmd+W after confirming `window` is frontmost & focused (works for Qt/WeChat/Electron).
+    func sendCmdWIfFrontmost(for window: WindowInfo) -> Bool {
+        guard AXIsProcessTrusted() else { return false }
+        if let axWindow = findAXWindowForClose(window) {
+            AXUIElementPerformAction(axWindow, kAXRaiseAction as CFString)
+            AXUIElementSetAttributeValue(axWindow, kAXMainAttribute as CFString, kCFBooleanTrue)
+            AXUIElementSetAttributeValue(axWindow, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            if pressCloseButton(on: axWindow) {
+                NSLog("[OrbitStage] closeWindow(\(window.appName) id=\(window.id)): pressed AXCloseButton after surface")
+                return true
+            }
+        }
+
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == window.pid else {
+            NSLog("[OrbitStage] closeWindow(\(window.appName) id=\(window.id)): target app not frontmost, skipping Cmd+W")
+            return false
+        }
+
+        let source = CGEventSource(stateID: .hidSystemState)
+        guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: 13, keyDown: true),
+              let keyUp = CGEvent(keyboardEventSource: source, virtualKey: 13, keyDown: false) else {
+            return false
+        }
+        keyDown.flags = .maskCommand
+        keyUp.flags = .maskCommand
+        keyDown.post(tap: .cgAnnotatedSessionEventTap)
+        keyUp.post(tap: .cgAnnotatedSessionEventTap)
+        NSLog("[OrbitStage] closeWindow(\(window.appName) id=\(window.id)): posted Cmd+W to frontmost app")
+        return true
+    }
+
+    private func findAXWindowForClose(_ window: WindowInfo) -> AXUIElement? {
+        if let exact = findAXWindow(for: window, requireExactID: true) {
+            return exact
+        }
+        // Fallback: if exact ID didn't match (e.g. Qt/Electron window ID remapping),
+        // match by unique non-empty title or if the app only has 1 AX window.
+        let appElement = AXUIElementCreateApplication(window.pid)
+        var windowsRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+              let axWindows = windowsRef as? [AXUIElement], !axWindows.isEmpty else {
+            return nil
+        }
+        if !window.title.isEmpty {
+            let titleMatches = axWindows.filter { candidate in
+                var titleRef: CFTypeRef?
+                AXUIElementCopyAttributeValue(candidate, kAXTitleAttribute as CFString, &titleRef)
+                return (titleRef as? String) == window.title
+            }
+            if titleMatches.count == 1 {
+                return titleMatches[0]
+            }
+        }
+        if axWindows.count == 1 {
+            return axWindows[0]
+        }
+        return nil
+    }
+
+    private func pressCloseButton(on axWindow: AXUIElement) -> Bool {
+        var closeBtnRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(axWindow, kAXCloseButtonAttribute as CFString, &closeBtnRef) == .success,
+           let closeBtnRef {
+            let closeBtn = closeBtnRef as! AXUIElement
+            if AXUIElementPerformAction(closeBtn, kAXPressAction as CFString) == .success {
+                return true
+            }
+        }
+
+        // Search children up to 2 levels deep (handles custom titlebar AXGroup -> AXCloseButton)
+        return pressNestedCloseButton(in: axWindow, depth: 2)
+    }
+
+    private func pressNestedCloseButton(in element: AXUIElement, depth: Int) -> Bool {
+        guard depth > 0 else { return false }
+        var childrenRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+              let children = childrenRef as? [AXUIElement] else {
+            return false
+        }
+        for child in children {
+            var subroleRef: CFTypeRef?
+            AXUIElementCopyAttributeValue(child, kAXSubroleAttribute as CFString, &subroleRef)
+            if (subroleRef as? String) == kAXCloseButtonSubrole {
+                if AXUIElementPerformAction(child, kAXPressAction as CFString) == .success {
+                    return true
+                }
+            }
+            if depth > 1 && pressNestedCloseButton(in: child, depth: depth - 1) {
+                return true
+            }
+        }
+        return false
+    }
+
+    func centerFrontmostWindow(in app: NSRunningApplication? = NSWorkspace.shared.frontmostApplication) {
         guard AXIsProcessTrusted() else { return }
-        guard let frontApp = NSWorkspace.shared.frontmostApplication,
+        guard let frontApp = app, !frontApp.isTerminated,
               frontApp.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
             return
         }
@@ -239,7 +391,7 @@ final class WindowActionService {
         }
     }
 
-    private func findAXWindow(for window: WindowInfo) -> AXUIElement? {
+    private func findAXWindow(for window: WindowInfo, requireExactID: Bool = false) -> AXUIElement? {
         let appElement = AXUIElementCreateApplication(window.pid)
         var windowsRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef) == .success,
@@ -247,20 +399,23 @@ final class WindowActionService {
             return nil
         }
 
-        // Filter down to standard windows first so we never accidentally raise/center a phantom Qt/WeChat popup
+        // Exact CGWindowID match across ALL AX windows first (so non-standard subrole dialogs/settings match reliably)
+        for candidate in axWindows {
+            var candidateID: CGWindowID = 0
+            if _AXUIElementGetWindow(candidate, &candidateID) == .success, candidateID == window.id {
+                return candidate
+            }
+        }
+
+        if requireExactID { return nil }
+
+        // Filter down to standard windows for fuzzy fallback so we never raise/center a phantom Qt/WeChat popup
         let standardWindows = axWindows.filter { candidate in
             var subRef: CFTypeRef?
             AXUIElementCopyAttributeValue(candidate, kAXSubroleAttribute as CFString, &subRef)
             return (subRef as? String) == kAXStandardWindowSubrole
         }
         let pool = standardWindows.isEmpty ? axWindows : standardWindows
-
-        for candidate in pool {
-            var candidateID: CGWindowID = 0
-            if _AXUIElementGetWindow(candidate, &candidateID) == .success, candidateID == window.id {
-                return candidate
-            }
-        }
 
         for candidate in pool {
             var titleRef: CFTypeRef?

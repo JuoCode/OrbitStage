@@ -16,6 +16,10 @@ final class ThumbnailCardModel: ObservableObject {
     @Published var isPushedOut: Bool = false
     @Published var isPulsing: Bool = false
     @Published var pulseNonce: Int = 0
+    @Published var cardHeight: CGFloat
+    @Published var stackIndex: Int = 0
+    @Published var stackCount: Int = 1
+    @Published var isStackExpanded: Bool = false
 
     init(
         windowInfo: WindowInfo,
@@ -24,6 +28,10 @@ final class ThumbnailCardModel: ObservableObject {
         edge: DockEdge,
         enable3DPerspective: Bool,
         isPinnedVisible: Bool,
+        cardHeight: CGFloat = 136,
+        stackIndex: Int = 0,
+        stackCount: Int = 1,
+        isStackExpanded: Bool = false,
         badgeLabel: String? = nil
     ) {
         self.windowInfo = windowInfo
@@ -32,6 +40,10 @@ final class ThumbnailCardModel: ObservableObject {
         self.edge = edge
         self.enable3DPerspective = enable3DPerspective
         self.isPinnedVisible = isPinnedVisible
+        self.cardHeight = cardHeight
+        self.stackIndex = stackIndex
+        self.stackCount = stackCount
+        self.isStackExpanded = isStackExpanded
         self.badgeLabel = badgeLabel
     }
 
@@ -62,6 +74,71 @@ struct ThumbnailCardCallbacks {
     let onDragEnded: (_ screenCenter: NSPoint) -> Void
 }
 
+/// Transparent AppKit click catcher that always accepts first mouse in non-activating panels,
+/// ensuring clicks on the hover close button never get swallowed by SwiftUI tap/drag gestures.
+struct FirstMouseClickOverlay: NSViewRepresentable {
+    let onClick: () -> Void
+    let onHoverChanged: (Bool) -> Void
+
+    func makeNSView(context: Context) -> FirstMouseClickNSView {
+        let view = FirstMouseClickNSView()
+        view.onClick = onClick
+        view.onHoverChanged = onHoverChanged
+        return view
+    }
+
+    func updateNSView(_ nsView: FirstMouseClickNSView, context: Context) {
+        nsView.onClick = onClick
+        nsView.onHoverChanged = onHoverChanged
+    }
+}
+
+final class FirstMouseClickNSView: NSView {
+    var onClick: (() -> Void)?
+    var onHoverChanged: ((Bool) -> Void)?
+    private var trackingArea: NSTrackingArea?
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea {
+            removeTrackingArea(trackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        onHoverChanged?(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        onHoverChanged?(false)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        // Consume mouseDown so parent card tap/drag gestures never see it
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if bounds.contains(pt) {
+            onClick?()
+        }
+    }
+}
+
+final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 struct ThumbnailCardView: View {
     @ObservedObject var model: ThumbnailCardModel
     let callbacks: ThumbnailCardCallbacks
@@ -69,6 +146,7 @@ struct ThumbnailCardView: View {
     let onPanelDragFinished: () -> NSPoint
 
     @State private var didBeginDrag = false
+    @State private var isCloseHovered = false
 
     private var tiltAngle: Double {
         guard model.enable3DPerspective, !model.isHovered, !model.isDragTargeted, !model.isDragging else { return 0 }
@@ -105,6 +183,43 @@ struct ThumbnailCardView: View {
         return model.isHovered ? 2.0 : 1.0
     }
 
+    private var compactScale: CGFloat {
+        min(1.0, max(0.62, model.cardHeight / 112.0))
+    }
+
+    private var titleIconSize: CGFloat {
+        round(28 * compactScale)
+    }
+
+    private var titleFontSize: CGFloat {
+        model.cardHeight < 86 ? 10.0 : 11.5
+    }
+
+    private var isCollapsedBehindCard: Bool {
+        model.stackCount > 1 && !model.isStackExpanded && model.stackIndex > 0
+    }
+
+    private var cardScale: CGFloat {
+        if model.isDragging || model.isDragTargeted { return 1.06 }
+        if model.isPulsing { return 1.05 }
+        if model.isHovered { return 1.03 }
+        if isCollapsedBehindCard {
+            let depth = CGFloat(min(model.stackIndex, 3))
+            return max(0.88, 1.0 - 0.04 * depth)
+        }
+        return 1.0
+    }
+
+    private var cardOpacity: Double {
+        if model.isHovered || model.isDragTargeted || model.isDragging { return 1.0 }
+        var alpha = model.isPushedOut ? 0.82 : 1.0
+        if isCollapsedBehindCard {
+            let depth = Double(min(model.stackIndex, 3))
+            alpha *= max(0.76, 1.0 - 0.08 * depth)
+        }
+        return alpha
+    }
+
     var body: some View {
         ZStack(alignment: .bottom) {
             // Card background & live preview
@@ -126,10 +241,10 @@ struct ThumbnailCardView: View {
                         if let icon = model.appIcon {
                             Image(nsImage: icon)
                                 .resizable()
-                                .frame(width: 34, height: 34)
+                                .frame(width: round(34 * compactScale), height: round(34 * compactScale))
                         }
                         Text(model.windowInfo.appName)
-                            .font(.system(size: 11, weight: .medium))
+                            .font(.system(size: titleFontSize, weight: .medium))
                             .foregroundStyle(.secondary)
                     }
                     .padding(.bottom, 14)
@@ -137,25 +252,33 @@ struct ThumbnailCardView: View {
             }
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
-            // Bottom title bar with 2x app icon (28x28)
-            HStack(spacing: 7) {
+            // Bottom title bar with app icon scaled cleanly for compact cards
+            HStack(spacing: model.cardHeight < 86 ? 5 : 7) {
                 if let icon = model.appIcon {
                     Image(nsImage: icon)
                         .resizable()
                         .interpolation(.high)
-                        .frame(width: 28, height: 28)
+                        .frame(width: titleIconSize, height: titleIconSize)
                         .shadow(color: Color.black.opacity(0.35), radius: 2, x: 0, y: 1)
                 }
                 Text(model.windowInfo.displayTitle)
-                    .font(.system(size: 11.5, weight: .medium))
+                    .font(.system(size: titleFontSize, weight: .medium))
                     .foregroundStyle(.white)
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .shadow(color: Color.black.opacity(0.45), radius: 1, x: 0, y: 1)
                 Spacer(minLength: 0)
+                if model.stackCount > 1 && !model.isStackExpanded && model.stackIndex == 0 {
+                    Text("\(model.stackCount)")
+                        .font(.system(size: 10, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(Capsule().fill(Color.white.opacity(0.24)))
+                }
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
+            .padding(.horizontal, model.cardHeight < 86 ? 6 : 8)
+            .padding(.vertical, model.cardHeight < 86 ? 4 : 6)
             .background(
                 LinearGradient(
                     colors: [Color.black.opacity(0.0), Color.black.opacity(0.72)],
@@ -177,50 +300,7 @@ struct ThumbnailCardView: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(borderColor, lineWidth: borderWidth)
         )
-        // Top-left hover close button
-        .overlay(alignment: .topLeading) {
-            if model.isHovered {
-                Button {
-                    callbacks.onCloseWindow()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 9.5, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(width: 20, height: 20)
-                        .background(Circle().fill(Color.black.opacity(0.68)))
-                        .overlay(Circle().strokeBorder(Color.white.opacity(0.35), lineWidth: 1))
-                }
-                .buttonStyle(.plain)
-                .offset(x: 6, y: 6)
-                .transition(.opacity.combined(with: .scale(scale: 0.8)))
-            }
-        }
-        // Top-right Dock notification badge
-        .overlay(alignment: .topTrailing) {
-            if let badge = model.badgeLabel, !badge.isEmpty {
-                badgeView(text: badge)
-                    .offset(x: 6, y: -6)
-            }
-        }
-        .shadow(
-            color: model.isPulsing
-                ? Color(nsColor: .systemRed).opacity(0.48)
-                : Color.black.opacity(model.isHovered || model.isDragTargeted ? 0.38 : 0.24),
-            radius: model.isHovered || model.isPulsing || model.isDragTargeted ? 11 : 6,
-            x: 0,
-            y: model.isHovered ? 5 : 3
-        )
-        .rotation3DEffect(.degrees(tiltAngle), axis: tiltAxis, perspective: 0.45)
-        .scaleEffect(model.isDragging ? 1.06 : (model.isDragTargeted ? 1.06 : (model.isPulsing ? 1.05 : (model.isHovered ? 1.03 : 1.0))))
-        .opacity(model.isPushedOut && !model.isHovered && !model.isDragTargeted && !model.isDragging ? 0.82 : 1.0)
-        .padding(10) // Room for shadow, 3D tilt, badge & pulse scale
         .contentShape(Rectangle())
-        .onHover { hovering in
-            if model.isHovered != hovering {
-                model.isHovered = hovering
-                callbacks.onHoverChanged(hovering)
-            }
-        }
         .onTapGesture {
             guard !model.isDragging else { return }
             let isShift = NSEvent.modifierFlags.contains(.shift)
@@ -245,6 +325,66 @@ struct ThumbnailCardView: View {
                     callbacks.onDragEnded(finalCenter)
                 }
         )
+        // Top-left hover close button (AppKit first-mouse catcher so clicks are never swallowed by card tap/drag)
+        .overlay(alignment: .topLeading) {
+            if model.isHovered && !isCollapsedBehindCard {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 22, height: 22)
+                    .background(
+                        Circle().fill(
+                            isCloseHovered
+                                ? Color(nsColor: .systemRed).opacity(0.92)
+                                : Color.black.opacity(0.72)
+                        )
+                    )
+                    .overlay(Circle().strokeBorder(Color.white.opacity(0.4), lineWidth: 1))
+                    .overlay(
+                        FirstMouseClickOverlay(
+                            onClick: {
+                                callbacks.onCloseWindow()
+                            },
+                            onHoverChanged: { hovering in
+                                isCloseHovered = hovering
+                            }
+                        )
+                    )
+                    .padding(.top, 6)
+                    .padding(.leading, 6)
+                    .transition(.opacity.combined(with: .scale(scale: 0.8)))
+            }
+        }
+        // Top-right Dock notification badge
+        .overlay(alignment: .topTrailing) {
+            if let badge = model.badgeLabel, !badge.isEmpty {
+                badgeView(text: badge)
+                    .offset(x: 6, y: -6)
+                    .allowsHitTesting(false)
+            }
+        }
+        .shadow(
+            color: model.isPulsing
+                ? Color(nsColor: .systemRed).opacity(0.48)
+                : Color.black.opacity(model.isHovered || model.isDragTargeted ? 0.38 : 0.24),
+            radius: model.isHovered || model.isPulsing || model.isDragTargeted ? 11 : 6,
+            x: 0,
+            y: model.isHovered ? 5 : 3
+        )
+        .rotation3DEffect(.degrees(tiltAngle), axis: tiltAxis, perspective: 0.45)
+        .scaleEffect(cardScale)
+        .opacity(cardOpacity)
+        .padding(10) // Room for shadow, 3D tilt, badge & pulse scale
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            if !hovering {
+                isCloseHovered = false
+            }
+            if model.isHovered != hovering {
+                model.isHovered = hovering
+                callbacks.onHoverChanged(hovering)
+            }
+        }
         .contextMenu {
             Button(L10n.t("Switch to Window", "切换到此窗口")) {
                 callbacks.onSelect(false)
@@ -271,6 +411,8 @@ struct ThumbnailCardView: View {
         .animation(.spring(response: 0.28, dampingFraction: 0.65), value: model.isPulsing)
         .animation(.easeOut(duration: 0.16), value: model.isDragTargeted)
         .animation(.easeOut(duration: 0.20), value: model.enable3DPerspective)
+        .animation(.easeOut(duration: 0.18), value: model.isStackExpanded)
+        .animation(.easeOut(duration: 0.18), value: model.stackIndex)
     }
 
     @ViewBuilder
@@ -370,6 +512,9 @@ final class ThumbnailPanel: NSPanel {
         enable3DPerspective: Bool,
         isPinnedVisible: Bool,
         initialFrame: NSRect,
+        stackIndex: Int = 0,
+        stackCount: Int = 1,
+        isStackExpanded: Bool = false,
         callbacks: ThumbnailCardCallbacks
     ) {
         self.windowID = windowInfo.id
@@ -379,7 +524,11 @@ final class ThumbnailPanel: NSPanel {
             appIcon: appIcon,
             edge: edge,
             enable3DPerspective: enable3DPerspective,
-            isPinnedVisible: isPinnedVisible
+            isPinnedVisible: isPinnedVisible,
+            cardHeight: initialFrame.height,
+            stackIndex: stackIndex,
+            stackCount: stackCount,
+            isStackExpanded: isStackExpanded
         )
 
         let padded = initialFrame.insetBy(dx: -10, dy: -10)
@@ -445,7 +594,7 @@ final class ThumbnailPanel: NSPanel {
                 return NSPoint(x: self.frame.midX, y: self.frame.midY)
             }
         )
-        let hostingView = NSHostingView(rootView: rootView)
+        let hostingView = FirstMouseHostingView(rootView: rootView)
         hostingView.frame = dropContainer.bounds
         hostingView.autoresizingMask = [.width, .height]
         hostingView.wantsLayer = true
@@ -466,7 +615,10 @@ final class ThumbnailPanel: NSPanel {
         enable3DPerspective: Bool,
         isPinnedVisible: Bool,
         badgeLabel: String?,
-        isPushedOut: Bool
+        isPushedOut: Bool,
+        stackIndex: Int,
+        stackCount: Int,
+        isStackExpanded: Bool
     ) {
         if model.windowInfo != windowInfo { model.windowInfo = windowInfo }
         if let thumbnail { model.thumbnail = thumbnail }
@@ -476,6 +628,19 @@ final class ThumbnailPanel: NSPanel {
         if model.isPinnedVisible != isPinnedVisible { model.isPinnedVisible = isPinnedVisible }
         if model.badgeLabel != badgeLabel { model.badgeLabel = badgeLabel }
         if model.isPushedOut != isPushedOut { model.isPushedOut = isPushedOut }
+        if model.stackIndex != stackIndex { model.stackIndex = stackIndex }
+        if model.stackCount != stackCount { model.stackCount = stackCount }
+        if model.isStackExpanded != isStackExpanded { model.isStackExpanded = isStackExpanded }
+    }
+
+    func setStackElevated(_ elevated: Bool) {
+        guard !model.isDragging else { return }
+        let desiredLevel: NSWindow.Level = elevated
+            ? NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
+            : .floating
+        if self.level != desiredLevel {
+            self.level = desiredLevel
+        }
     }
 
     func setZenHidden(_ hidden: Bool, animated: Bool) {
@@ -492,6 +657,9 @@ final class ThumbnailPanel: NSPanel {
     }
 
     func moveTo(_ cardFrame: NSRect, animated: Bool) {
+        if abs(model.cardHeight - cardFrame.height) > 2 {
+            model.cardHeight = cardFrame.height
+        }
         let padded = cardFrame.insetBy(dx: -paddingOffset, dy: -paddingOffset)
 
         let dx = abs(padded.origin.x - lastTargetFrame.origin.x)

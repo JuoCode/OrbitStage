@@ -32,7 +32,7 @@ struct SettingsPopoverView: View {
                     if !permissions.accessibilityGranted {
                         permissionRow(
                             title: L10n.t("Accessibility", "辅助功能权限"),
-                            subtitle: L10n.t("Center windows, track resize & read Dock badges", "用于监听窗口缩放、居中与读取 Dock 角标"),
+                            subtitle: L10n.t("Move, resize, or close windows and read Dock badges", "用于移动、调整或关闭窗口，以及读取 Dock 角标"),
                             actionTitle: L10n.t("Grant", "去授权")
                         ) {
                             permissions.requestAccessibility()
@@ -92,6 +92,7 @@ struct SettingsPopoverView: View {
                 Toggle(L10n.t("Auto-hide other windows", "自动隐藏其他窗口（只留当前）"), isOn: $controller.hideOtherApps)
                 Toggle(L10n.t("Center window on click", "点击缩略图后自动居中"), isOn: $controller.centerOnClick)
                 Toggle(L10n.t("Remember per-app window size", "记住每个 App 的居中尺寸"), isOn: $controller.rememberAppSizes)
+                Toggle(L10n.t("Enable top & bottom slots", "开启上下槽位"), isOn: $controller.enableTopBottomSlots)
                 Toggle(L10n.t("3D arc perspective", "微弧幕 3D 透视效果"), isOn: $controller.enable3DPerspective)
                 Toggle(L10n.t("Launch at login", "登录时自动启动"), isOn: Binding(
                     get: { launchAtLogin.isEnabled },
@@ -235,6 +236,13 @@ struct SettingsPopoverView: View {
                 ))
                 .font(.system(size: 10.5))
                 .foregroundStyle(.secondary)
+
+                if let message = controller.windowCloseMessage {
+                    Text(message)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
 
                 if let err = controller.captureService.lastError {
                     Text(L10n.t("Capture note: \(err)", "截屏提示：\(err)"))

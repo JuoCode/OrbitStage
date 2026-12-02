@@ -43,6 +43,7 @@ final class MenuBarController: NSObject {
         if popover.isShown {
             popover.performClose(sender)
         } else {
+            controller.captureCenterTarget()
             controller.permissions.refresh()
             controller.launchAtLogin.refresh()
             hostingController.view.layoutSubtreeIfNeeded()

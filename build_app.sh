@@ -29,6 +29,11 @@ else
     codesign --force --deep --sign - "$APP_BUNDLE"
 fi
 
+if [ "${1:-}" = "--build-only" ]; then
+    echo "Done: $APP_BUNDLE"
+    exit 0
+fi
+
 echo "Syncing to /Applications/$APP_NAME.app..."
 rm -rf "/Applications/$APP_NAME.app"
 cp -R "$APP_BUNDLE" "/Applications/$APP_NAME.app"
