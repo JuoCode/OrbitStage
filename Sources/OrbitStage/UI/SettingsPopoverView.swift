@@ -262,6 +262,7 @@ struct SettingsPopoverView: View {
         }
         .padding(14)
         .frame(width: 318)
+        .fixedSize(horizontal: false, vertical: true)
         .onAppear {
             permissions.refresh()
             launchAtLogin.refresh()
